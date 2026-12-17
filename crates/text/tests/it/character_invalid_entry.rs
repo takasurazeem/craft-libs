@@ -1,9 +1,8 @@
 //! The Character panel's size field under a region's number format (PhotoCraft #17865). Under a decimal comma a dot is
 //! no digit group, so "12.345" and "0.004" are invalid entries as "abc" is: Enter reports
-//! `CharacterControlsOutput::invalid_size` once, with the field's range and the size it keeps, and makes no size edit,
-//! so the host adds no history state, also when the entry is typed one key at a time and its start ("12", "0") is a
-//! size. The comma and typed units still set the size, and a decimal point keeps its reading and reports nothing. A
-//! size typed and not committed gives way to what ends it first: a preset pick, a scrub, or another text's target.
+//! `CharacterControlsOutput::invalid_size` once, with the field's range, and the size stays as it was, so the host adds
+//! no history state; under a decimal comma typed text applies when it commits, so no part of the entry changes it
+//! first. The comma and typed units still set the size, and a decimal point keeps its reading. First written by Dylan M. Taylor (craft-libs#8906).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -28,23 +27,15 @@ fn region_host(tag: &str) -> Arc<Host> {
     Arc::new(Host::builder(AppInfo { id: "trial", name: "Trial", version: "0" }).i18n(Arc::new(i18n)).build())
 }
 
-/// How the entry reaches the field: in one text event, as a paste or an input method sends it, or one key at a time,
-/// with a pass between keys, as a person types it.
-#[derive(Clone, Copy, Debug)]
-enum Typing {
-    Whole,
-    ByKey,
-}
-
-/// The sizes the panel's edits carry and its invalid-entry reports, after `text` is typed over the size under the
-/// region `tag` and committed with Enter.
-fn size_entered(tag: &str, text: &str, typing: Typing) -> (Vec<f32>, Vec<RangeAlert>) {
+/// The sizes the panel's edits leave the binding at, in order, and its invalid-entry reports, after `typed` is typed
+/// over the size under the region `tag`, one frame per piece as keystrokes come, and committed with Enter.
+fn size_entered(tag: &str, typed: &[&str]) -> (Vec<f32>, Vec<RangeAlert>) {
     let (sizes, reports) = (Rc::new(RefCell::new(Vec::new())), Rc::new(RefCell::new(Vec::new())));
     let (size_sink, report_sink) = (sizes.clone(), reports.clone());
     let mut fixture = Fixture::new(move |ui| {
         let values = CharacterValues { size: Some(START), ..CharacterValues::default() };
         let out = CharacterControls::new("Character", &values, &[], &[]).show(ui);
-        size_sink.borrow_mut().extend(out.edits.iter().filter_map(|edit| match edit.value() {
+        size_sink.borrow_mut().extend(out.edits.iter().filter_map(|edit| match edit.landed() {
             Some(CharacterChange::Size(points)) => Some(*points),
             _ => None,
         }));
@@ -54,59 +45,75 @@ fn size_entered(tag: &str, text: &str, typing: Typing) -> (Vec<f32>, Vec<RangeAl
     fixture.room(vec2(402.0, 800.0)).settle();
     let field = fixture.by_label("Font size").expect("the font-size field");
     fixture.click(&field).settle();
-    fixture.key(Key::A, Modifiers::COMMAND).settle();
-    match typing {
-        Typing::Whole => {
-            fixture.type_text(text).settle();
-        }
-        Typing::ByKey => {
-            for key in text.chars() {
-                fixture.type_text(&key.to_string()).settle();
-            }
-        }
+    fixture.key(Key::A, Modifiers::COMMAND);
+    for piece in typed {
+        fixture.type_text(piece).settle();
     }
     fixture.key(Key::Enter, Modifiers::NONE).settle();
     (sizes.borrow().clone(), reports.borrow().clone())
 }
 
+/// The entry as one piece, as a paste or an input method sends it, and one key at a time, as a person types it.
+fn typings(text: &str) -> [Vec<String>; 2] {
+    [vec![text.to_owned()], text.chars().map(String::from).collect()]
+}
+
+/// The sizes and reports of `size_entered` over the owned `pieces`.
+fn entered(tag: &str, pieces: &[String]) -> (Vec<f32>, Vec<RangeAlert>) {
+    let pieces: Vec<&str> = pieces.iter().map(String::as_str).collect();
+    size_entered(tag, &pieces)
+}
+
 #[trial]
 fn a_dot_under_a_decimal_comma_is_an_invalid_size_and_keeps_the_size() {
-    for typing in [Typing::Whole, Typing::ByKey] {
-        for text in ["abc", "0.004", "12.345", "12.5"] {
-            let (sizes, reports) = size_entered("de", text, typing);
-            assert!(sizes.is_empty(), "{text} ({typing:?}): no size edit, so no history state: {sizes:?}");
-            assert_eq!(reports.len(), 1, "{text} ({typing:?}): one invalid-entry report, in the pass Enter committed: {reports:?}");
+    for text in ["abc", "0.004", "12.345", "12.5"] {
+        for pieces in typings(text) {
+            let (sizes, reports) = entered("de", &pieces);
+            assert!(sizes.is_empty(), "{text} ({} pieces): no size edit, so no history state: {sizes:?}", pieces.len());
+            assert_eq!(reports.len(), 1, "{text} ({} pieces): one invalid-entry report, in the pass Enter committed: {reports:?}", pieces.len());
             let report = &reports[0];
-            assert_eq!(report.kept, f64::from(START), "{text} ({typing:?}): the report names the size that stays");
             assert!(
-                report.range.contains(&report.kept) && !report.range.contains(&12345.0),
-                "{text} ({typing:?}): the report carries the size range: {report:?}"
+                report.range.contains(&f64::from(START)) && !report.range.contains(&12345.0),
+                "{text}: the report carries the size range: {report:?}"
             );
+            assert!(*report.range.start() > 0.0, "{text}: the range starts above 0: {report:?}");
         }
+    }
+}
+
+/// Typed a key at a time, no part of the entry ("12" of "12.345") changes the size before the invalid entry is
+/// reported, so the size stays as it was.
+#[trial]
+fn an_invalid_entry_typed_key_by_key_never_changes_the_size() {
+    for typed in [&["1", "2", ".", "3", "4", "5"][..], &["0", ".", "0", "0", "4"][..]] {
+        let (sizes, reports) = size_entered("de", typed);
+        assert_eq!(reports.len(), 1, "{typed:?}: one invalid-entry report: {reports:?}");
+        assert!(sizes.iter().all(|size| *size == START), "{typed:?}: the size stays where it began: {sizes:?}");
     }
 }
 
 #[trial]
 fn a_comma_decimal_and_typed_units_still_set_the_size_under_a_decimal_comma() {
-    for typing in [Typing::Whole, Typing::ByKey] {
-        for (text, points) in [("12,5", 12.5), ("10px", 10.0), ("1in", 72.0), ("1cm", 72.0 / 2.54)] {
-            let (sizes, reports) = size_entered("de", text, typing);
+    for (text, points) in [("12,5", 12.5), ("10px", 10.0), ("1in", 72.0), ("1cm", 72.0 / 2.54)] {
+        for pieces in typings(text) {
+            let (sizes, reports) = entered("de", &pieces);
             assert!(
                 !sizes.is_empty() && sizes.iter().all(|size| (f64::from(*size) - points).abs() < 0.01),
-                "{text} ({typing:?}) sets {points} pt: {sizes:?}"
+                "{text} ({} pieces) sets {points} pt: {sizes:?}",
+                pieces.len()
             );
-            assert!(reports.is_empty(), "{text} ({typing:?}) is a valid size: {reports:?}");
+            assert!(reports.is_empty(), "{text} ({} pieces) is a valid size: {reports:?}", pieces.len());
         }
     }
 }
 
 #[trial]
 fn a_decimal_point_keeps_its_reading() {
-    let (sizes, reports) = size_entered("en", "12.5", Typing::Whole);
+    let (sizes, reports) = size_entered("en", &["12.5"]);
     assert!(!sizes.is_empty() && sizes.iter().all(|size| *size == 12.5), "12.5 sets 12.5 pt under a decimal point: {sizes:?}");
     assert!(reports.is_empty(), "12.5 is a valid size under a decimal point: {reports:?}");
     // The invalid-entry report belongs to the strict reading: a decimal point keeps its silent refusal of "abc".
-    let (sizes, reports) = size_entered("en", "abc", Typing::Whole);
+    let (sizes, reports) = size_entered("en", &["abc"]);
     assert!(sizes.is_empty(), "abc sets no size under a decimal point: {sizes:?}");
     assert!(reports.is_empty(), "abc reports nothing under a decimal point: {reports:?}");
 }
@@ -138,7 +145,7 @@ impl Panel {
             };
             let out = controls.show(ui);
             for edit in &out.edits {
-                if let Some(CharacterChange::Size(points)) = edit.value() {
+                if let Some(CharacterChange::Size(points)) = edit.landed() {
                     shown_in.set(Some(*points));
                     sizes_in.borrow_mut().push(*points);
                 }
